@@ -9,7 +9,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
 from pathlib import Path
 
-from pricing import PRICING
+from pricing import PRICING, pricing_meta
 from datetime import datetime
 
 from scanner import VERSION, init_db
@@ -430,6 +430,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .section-header .section-title { margin-bottom: 0; }
   .export-btn { background: var(--card); border: 1px solid var(--border); color: var(--muted); padding: 3px 10px; border-radius: 5px; cursor: pointer; font-size: 11px; }
   .export-btn:hover { color: var(--text); border-color: var(--accent); }
+  .section-sub { font-size: 11px; font-weight: 400; text-transform: none; letter-spacing: 0; margin-left: 6px; }
+  .pricing-link { color: var(--blue); font-size: 12px; text-decoration: none; white-space: nowrap; }
+  .pricing-link:hover { text-decoration: underline; }
   .table-card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 20px; margin-bottom: 24px; overflow-x: auto; }
   .table-foot { display: flex; justify-content: flex-end; align-items: center; gap: 12px; margin-top: 12px; }
   .table-foot:empty { margin-top: 0; }
@@ -574,6 +577,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </button>
     <div class="jump-panel">
       <button class="jump-link" data-target="sec-cost-model">Cost by Model</button>
+      <button class="jump-link" data-target="sec-pricing">API Pricing</button>
       <button class="jump-link" data-target="sec-dispatches">Dispatches</button>
       <button class="jump-link" data-target="sec-sessions">Sessions</button>
       <button class="jump-link" data-target="sec-cost-project">Cost by Project</button>
@@ -631,6 +635,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <tbody id="model-cost-body"></tbody>
     </table>
     <div class="table-foot" id="model-cost-foot"></div>
+  </div>
+  <div class="table-card" id="sec-pricing" data-card="api-pricing">
+    <div class="section-header">
+      <div class="section-title"><span class="card-caret">&#9656;</span>API Pricing <span class="section-sub muted" id="pricing-sub"></span></div>
+      <a class="pricing-link" id="pricing-link" href="https://claude.com/pricing#api" target="_blank" rel="noopener">claude.com/pricing#api &#8599;</a>
+    </div>
+    <table>
+      <thead><tr>
+        <th>Family</th><th>Latest model</th><th>Input</th><th>Output</th><th>Cache Write</th><th>Cache Read</th>
+      </tr></thead>
+      <tbody id="pricing-body"></tbody>
+    </table>
   </div>
   <div class="table-card" id="sec-dispatches" data-card="dispatches">
     <div class="section-header"><div class="section-title"><span class="card-caret">&#9656;</span>Top Subagent Dispatches <span class="info-icon" tabindex="0" role="img" aria-label="About this table" title="Ranked by total tokens. &quot;unknown&quot; means the parent dispatch record wasn't found."><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg></span></div><button class="export-btn" onclick="exportDispatchesCSV()" title="Export all filtered subagent dispatches to CSV">&#x2913; CSV</button></div>
@@ -809,6 +825,31 @@ function tzDisplayName(tzMode) {
 
 // ── Pricing (injected from pricing.py at render time) ─────────────────────
 const PRICING = /*__PRICING_JSON__*/;
+// { as_of, url, latest: [{family, model}] } — also injected from pricing.py.
+const PRICING_META = /*__PRICING_META_JSON__*/;
+
+// Static card: current list prices (USD / MTok) for the latest model of each
+// family, with a link to Anthropic's pricing page.
+function renderPricingCard() {
+  const fmtPrice = v => '$' + v.toFixed(2);
+  document.getElementById('pricing-sub').textContent =
+    'USD per 1M tokens \u00b7 as of ' + PRICING_META.as_of;
+  const link = document.getElementById('pricing-link');
+  link.href = PRICING_META.url;
+  link.textContent = PRICING_META.url.replace(/^https?:\/\//, '') + ' \u2197';
+  document.getElementById('pricing-body').innerHTML = PRICING_META.latest.map(({ family, model }) => {
+    const p = PRICING[model];
+    if (!p) return '';
+    return `<tr>
+      <td>${esc(family)}</td>
+      <td><span class="model-tag">${esc(model)}</span></td>
+      <td class="num">${fmtPrice(p.input)}</td>
+      <td class="num">${fmtPrice(p.output)}</td>
+      <td class="num">${fmtPrice(p.cache_write)}</td>
+      <td class="num">${fmtPrice(p.cache_read)}</td>
+    </tr>`;
+  }).join('');
+}
 
 function isBillable(model) {
   if (!model) return false;
@@ -2324,6 +2365,7 @@ function initSectionNav() {
 }
 
 applyTheme();
+renderPricingCard();
 initFooterMeta();
 initSectionNav();
 loadData();
@@ -2364,6 +2406,7 @@ def render_html():
         HTML_TEMPLATE
         .replace("__APP_CONFIG_JSON__", config)
         .replace("/*__PRICING_JSON__*/", json.dumps(PRICING))
+        .replace("/*__PRICING_META_JSON__*/", json.dumps(pricing_meta()))
         .encode("utf-8")
     )
 

@@ -494,5 +494,34 @@ class TestPricingParity(unittest.TestCase):
             )
 
 
+class TestPricingCard(unittest.TestCase):
+    """The API Pricing card is driven by pricing.py metadata injected at render."""
+
+    def _render(self):
+        from dashboard import render_html
+        return render_html().decode("utf-8")
+
+    def test_latest_models_have_prices(self):
+        from pricing import LATEST_MODELS, PRICING
+        for family, model in LATEST_MODELS.items():
+            self.assertIn(model, PRICING, f"{family} latest model {model} has no price row")
+
+    def test_meta_injected(self):
+        import re, json
+        from pricing import pricing_meta
+        html = self._render()
+        self.assertNotIn("__PRICING_META_JSON__", html)
+        m = re.search(r"const PRICING_META = (\{.*?\});\n", html)
+        self.assertIsNotNone(m)
+        self.assertEqual(json.loads(m.group(1)), pricing_meta())
+
+    def test_card_markup(self):
+        html = self._render()
+        self.assertIn('id="sec-pricing"', html)
+        self.assertIn('data-target="sec-pricing"', html)
+        self.assertIn('href="https://claude.com/pricing#api"', html)
+        self.assertIn("renderPricingCard();", html)
+
+
 if __name__ == "__main__":
     unittest.main()
