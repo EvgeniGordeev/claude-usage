@@ -28,9 +28,9 @@ Issues = "https://github.com/phuryn/claude-usage/issues"
 [project.scripts]
 claude-usage = "cli:main"
 
-# Three top-level modules, no package directory — mirror the flat repo layout.
+# Four top-level modules, no package directory — mirror the flat repo layout.
 [tool.setuptools]
-py-modules = ["cli", "scanner", "dashboard"]
+py-modules = ["cli", "scanner", "dashboard", "pricing"]
 
 [tool.setuptools.dynamic]
 version = { attr = "scanner.VERSION" }
