@@ -7,10 +7,16 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from scanner import get_db, init_db, upsert_sessions, insert_turns
-from dashboard import get_dashboard_data, DashboardHandler, HTML_TEMPLATE
+from dashboard import get_dashboard_data, DashboardHandler, HTML_TEMPLATE, render_html
+
+# HTML_TEMPLATE carries /*__...__*/ pricing placeholders; scripts that run
+# the page's JS need the rendered page with the tables injected.
+RENDERED_HTML = render_html().decode("utf-8")
 
 try:
     from http.server import HTTPServer
@@ -63,6 +69,15 @@ class TestGetDashboardData(unittest.TestCase):
         self.assertIn("daily_by_model", data)
         self.assertIn("sessions_all", data)
         self.assertIn("generated_at", data)
+
+    def test_snapshot_time_and_offset_use_one_server_clock_read(self):
+        server_time = datetime(2026, 6, 1, 0, 15, tzinfo=timezone(timedelta(minutes=345)))
+        with mock.patch("dashboard.datetime") as clock:
+            clock.now.return_value.astimezone.return_value = server_time
+            data = get_dashboard_data(db_path=self.db_path)
+        clock.now.assert_called_once()
+        self.assertEqual(data.get("server_utc_offset_minutes"), 345)
+        self.assertEqual(data["generated_at"], "2026-06-01 00:15:00")
 
     def test_models_populated(self):
         data = get_dashboard_data(db_path=self.db_path)
@@ -123,7 +138,88 @@ class TestGetDashboardData(unittest.TestCase):
         rows = data["hourly_by_model"]
         self.assertTrue(all("day" in r and "model" in r for r in rows))
         self.assertTrue(all(r["model"] == "claude-sonnet-4-6" for r in rows))
-        self.assertTrue(all(r["day"] == "2026-04-08" for r in rows))
+        expected = {
+            hour: datetime.fromisoformat(stamp).astimezone().date().isoformat()
+            for hour, stamp in [(9, "2026-04-08T09:30:00+00:00"), (14, "2026-04-08T14:15:00+00:00")]
+        }
+        self.assertEqual({r["hour"]: r["day"] for r in rows}, expected)
+
+
+class TestSessionCache1h(unittest.TestCase):
+    """Sessions carry their 1-hour cache-write total, so the session, project
+    and branch costs price it like the daily rows do (#162)."""
+
+    def test_sessions_include_cache_creation_1h(self):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db_path = Path(tmp.name)
+        try:
+            conn = get_db(db_path)
+            init_db(conn)
+            upsert_sessions(conn, [{
+                "session_id": "s1", "project_name": "user/p",
+                "first_timestamp": "2026-11-20T09:00:00Z",
+                "last_timestamp": "2026-11-20T10:00:00Z",
+                "git_branch": "main", "model": "claude-opus-5-5",
+                "total_input_tokens": 1, "total_output_tokens": 1,
+                "total_cache_read": 0, "total_cache_creation": 1000,
+                "total_cache_creation_1h": 800, "turn_count": 1,
+            }])
+            conn.commit()
+            conn.close()
+            data = get_dashboard_data(db_path=db_path)
+            self.assertEqual(data["sessions_all"][0]["cache_creation_1h"], 800)
+        finally:
+            os.unlink(db_path)
+
+    def test_session_cost_prices_each_models_1h_share(self):
+        """#165's per-model session breakdown carries the 1-hour share, and
+        sessionCost prices each model's row like cli.calc_cost does."""
+        import json, shutil, subprocess
+        from cli import calc_cost
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        db_path = Path(tmp.name)
+        turns = [
+            ("claude-fable-5-2", "m1", 100, 2000, 5_000_000, 1_000_000, 900_000),
+            ("claude-sonnet-5-5", "m2", 50, 800, 2_000_000, 400_000, 0),
+        ]
+        try:
+            conn = get_db(db_path)
+            init_db(conn)
+            upsert_sessions(conn, [{
+                "session_id": "s1", "project_name": "user/p",
+                "first_timestamp": "2026-11-20T09:00:00Z",
+                "last_timestamp": "2026-11-20T10:00:00Z",
+                "git_branch": "main", "model": "claude-fable-5-2",
+                "total_input_tokens": 0, "total_output_tokens": 0,
+                "total_cache_read": 0, "total_cache_creation": 0, "turn_count": 0,
+            }])
+            insert_turns(conn, [{
+                "session_id": "s1", "timestamp": "2026-11-20T09:30:00Z", "model": model,
+                "message_id": mid, "input_tokens": i, "output_tokens": o,
+                "cache_read_tokens": cr, "cache_creation_tokens": cc,
+                "cache_creation_1h_tokens": c1, "tool_name": None, "cwd": "/tmp",
+            } for model, mid, i, o, cr, cc, c1 in turns])
+            conn.commit()
+            conn.close()
+            session = get_dashboard_data(db_path=db_path)["sessions_all"][0]
+        finally:
+            os.unlink(db_path)
+
+        by_model = {m["model"]: m for m in session["by_model"]}
+        self.assertEqual(by_model["claude-fable-5-2"]["cache_creation_1h"], 900_000)
+        expected = sum(calc_cost(model, i, o, cr, cc, c1) for model, _, i, o, cr, cc, c1 in turns)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = RENDERED_HTML.index("const PRICING = {")
+        end = RENDERED_HTML.index("// ── Formatting")
+        script = (RENDERED_HTML[start:end]
+                  + ";console.log(JSON.stringify(sessionCost(" + json.dumps(session) + ")));")
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
+        self.assertAlmostEqual(json.loads(out), expected, places=9)
 
 
 class TestEmptyStringModelNormalization(unittest.TestCase):
@@ -210,7 +306,7 @@ class TestMixedNullAndEmptyModel(unittest.TestCase):
             INSERT INTO turns (session_id, timestamp, model, input_tokens,
                 output_tokens, cache_read_tokens, cache_creation_tokens,
                 tool_name, cwd)
-            VALUES ('sess-mix', '2026-04-08T09:30:00Z', NULL, 100, 50, 0, 0, NULL, '/tmp')
+            VALUES ('sess-mix', '2026-04-08T09:00:00Z', NULL, 100, 50, 0, 0, NULL, '/tmp')
         """)
         conn.commit()
         conn.close()
@@ -248,7 +344,7 @@ class TestNonBillableModelFallback(unittest.TestCase):
     def test_readurlmodels_fallback_in_html_template(self):
         # The fallback logic is JS; we assert the source contains the guard so
         # a future refactor doesn't silently remove it.
-        self.assertIn("billable.length ? billable : allModels", HTML_TEMPLATE)
+        self.assertIn("defaults.length ? defaults : allModels", HTML_TEMPLATE)
 
 
 class TestDashboardHTTP(unittest.TestCase):
@@ -263,6 +359,9 @@ class TestDashboardHTTP(unittest.TestCase):
         import scanner as _s
         cls._tmpdir = tempfile.TemporaryDirectory()
         tmp = Path(cls._tmpdir.name)
+        cls._codex_home = mock.patch.dict(os.environ, {"CODEX_HOME": str(tmp / "codex")})
+        cls._codex_home.start()
+        cls.addClassCleanup(cls._codex_home.stop)
         tmp_projects = tmp / "projects"
         tmp_projects.mkdir()
         cls._patches = {
@@ -315,6 +414,7 @@ class TestDashboardHTTP(unittest.TestCase):
         with urllib.request.urlopen(url) as resp:
             self.assertEqual(resp.status, 200)
             self.assertIn("application/json", resp.headers["Content-Type"])
+            self.assertEqual(resp.headers["Cache-Control"], "no-store")
             data = json.loads(resp.read())
             # Should have expected keys (or error if no DB)
             self.assertTrue("all_models" in data or "error" in data)
@@ -422,6 +522,46 @@ class TestHTMLTemplate(unittest.TestCase):
         """Verify getPricing returns null for non-Anthropic models."""
         self.assertIn("return null;", HTML_TEMPLATE)
 
+    def test_inline_scripts_parse(self):
+        """A syntax error anywhere in the embedded JS blanks the whole
+        dashboard, and no other test would notice. Parse every inline script
+        with node (skipped where node isn't installed)."""
+        import re, shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        scripts = re.findall(r"<script>(.*?)</script>", RENDERED_HTML, re.S)
+        self.assertTrue(scripts)
+        for i, code in enumerate(scripts):
+            with self.subTest(script=i):
+                result = subprocess.run(
+                    [node, "-e", "new (require('vm').Script)(require('fs').readFileSync(0, 'utf8'))"],
+                    input=code, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+
+    def test_short_model_name_ignores_date_suffix(self):
+        """The model filter's compact label: a date suffix is not a minor
+        version ("claude-sonnet-4-20250514" is Sonnet 4, not Sonnet 4.20250514)."""
+        import json, shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = HTML_TEMPLATE.index("function shortModelName(")
+        end = HTML_TEMPLATE.index("\n}\n", start) + 3
+        cases = {
+            "claude-opus-5-5": "Opus 5.5",
+            "claude-fable-5-2": "Fable 5.2",
+            "claude-sonnet-5-5-20261001": "Sonnet 5.5",
+            "claude-fable-5-20260601": "Fable 5",
+            "claude-sonnet-4-20250514": "Sonnet 4",
+            "claude-haiku-4-5-20251001": "Haiku 4.5",
+            "glm-5.4": "glm-5.4",
+        }
+        script = (HTML_TEMPLATE[start:end] + ";console.log(JSON.stringify("
+                  + json.dumps(list(cases)) + ".map(shortModelName)));")
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(dict(zip(cases, json.loads(out))), cases)
+
     def test_hourly_chart_canvas_present(self):
         """Hourly distribution chart has a canvas + TZ toggle."""
         self.assertIn('id="chart-hourly"', HTML_TEMPLATE)
@@ -492,6 +632,208 @@ class TestPricingParity(unittest.TestCase):
                 CLI_PRICING[model]["output"], js_prices[model]["output"],
                 msg=f"{model} output price mismatch"
             )
+            # Cache prices too: they are most of a Claude Code bill, and the
+            # 5.x models set cache reads that don't follow from the input price.
+            for field in ("cache_read", "cache_write"):
+                self.assertAlmostEqual(
+                    CLI_PRICING[model][field], js_prices[model][field],
+                    msg=f"{model} {field} price mismatch")
+
+    def test_js_row_cost_prices_1h_writes_like_python(self):
+        """rowCost (every dashboard cost goes through it) bills the 1-hour
+        share at 2x input, matching cli.calc_cost; a row without the field
+        bills everything at the 5-minute rate."""
+        import json, shutil, subprocess
+        from cli import calc_cost
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = RENDERED_HTML.index("const PRICING = {")
+        end = RENDERED_HTML.index("\n}\n", RENDERED_HTML.index("function rowCost(")) + 3
+        rows = [
+            {"model": "claude-opus-5-5", "input": 1000, "output": 2000, "cache_read": 3_000_000,
+             "cache_creation": 1_000_000, "cache_creation_1h": 600_000},
+            {"model": "claude-sonnet-4-6", "input": 10, "output": 20, "cache_read": 0,
+             "cache_creation": 1_000_000},
+        ]
+        script = (RENDERED_HTML[start:end]
+                  + ";console.log(JSON.stringify(" + json.dumps(rows) + ".map(rowCost)));")
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
+        for row, js_cost in zip(rows, json.loads(out)):
+            py_cost = calc_cost(row["model"], row["input"], row["output"], row["cache_read"],
+                                row["cache_creation"], row.get("cache_creation_1h", 0))
+            self.assertAlmostEqual(js_cost, py_cost, places=9)
+        # Opus 5.5: 600K at $8 + 400K at $5 + 3M reads at $0.20 + I/O.
+        self.assertAlmostEqual(json.loads(out)[0], 4.8 + 2.0 + 0.6 + 0.004 + 0.04, places=9)
+
+    def test_no_dashboard_only_models(self):
+        from cli import PRICING as CLI_PRICING
+        self.assertEqual(set(self._extract_js_pricing()), set(CLI_PRICING))
+
+    def test_js_resolution_matches_python(self):
+        """getPricing (JS) and get_pricing (Python) resolve ids the same way:
+        exact, longest boundary prefix, then the family fallback. Runs the
+        dashboard's own functions in node; skipped where node isn't installed."""
+        import json, re, shutil, subprocess
+        from cli import get_pricing
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = RENDERED_HTML.index("const PRICING = {")
+        end = RENDERED_HTML.index("function calcCost(")
+        js = RENDERED_HTML[start:end]
+        ids = ["claude-fable-5-20260601", "claude-fable-5-2", "claude-fable-5-2-20261101",
+               "claude-mythos-5-1", "claude-opus-5-5-20261001", "claude-opus-5-thinking",
+               "claude-sonnet-5-5", "claude-sonnet-5-20260801", "claude-haiku-5-5-20261001",
+               "claude-haiku-4-5-20251001", "some-fable-variant", "claude-opus-9",
+               "claude-sonnet-x", "gemma-3", ""]
+        script = js + ";console.log(JSON.stringify(" + json.dumps(ids) + ".map(model => getPricing(model))));"
+        out = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True).stdout
+        for model, js_p in zip(ids, json.loads(out)):
+            with self.subTest(model=model):
+                self.assertEqual(js_p, get_pricing(model))
+
+    def test_openai_models_prices_and_lookup_match_in_both_tiers(self):
+        import shutil, subprocess
+        from cli import OPENAI_PRICING, get_pricing
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        start = RENDERED_HTML.index("const PRICING = {")
+        end = RENDERED_HTML.index("function calcCost(")
+        unknown = ["gpt-6.2-luna", "gpt-6.2-terra", "gpt-6.1-astra", "gpt-6.1-luna",
+                   "gpt-synthetic-unpriced", "gpt-5-codex-mini", "gpt-5.3-codex-spark", "gpt-5.4-pro",
+                   "gpt-6.2-sol-preview", "gpt-opus-sonnet", "claude-opus-5"]
+        snapshots = ["gpt-6.2-sol-2026-11-01", "gpt-5.4-mini-20261101", "gpt-5.3-codex-2026-01-01",
+                     "gpt-5.1-codex-2025-11-13", "o4-mini-2025-04-16", "o3-2025-04-16"]
+        ids = [*OPENAI_PRICING, *snapshots, *unknown]
+        script = (RENDERED_HTML[start:end] + "\nconst ids = " + json.dumps(ids) +
+                  ";console.log(JSON.stringify({ table: OPENAI_PRICING, prices: ids.map("
+                  "model => [getPricing(model, false, 'codex'), getPricing(model, true, 'codex')]), "
+                  "withoutSource: ids.map(model => getPricing(model)), "
+                  "nonClaude: ['gpt-opus-sonnet', 'openai/gpt-opus-sonnet'].map(model => getPricing(model)) }));")
+        actual = json.loads(subprocess.run([node, "-e", script], capture_output=True,
+                                          text=True, check=True).stdout)
+        self.assertEqual(actual["table"], {model: list(tiers) for model, tiers in OPENAI_PRICING.items()})
+        self.assertEqual(actual["prices"], [[get_pricing(model, long, "codex") for long in (False, True)]
+                                           for model in ids])
+        self.assertEqual(actual["prices"][-len(unknown):], [[None, None]] * len(unknown))
+        self.assertEqual(actual["withoutSource"], [get_pricing(model) for model in ids])
+        self.assertEqual(actual["nonClaude"], [None, None])
+        self.assertIsNone(get_pricing("openai/gpt-opus-sonnet"))
+
+    def test_published_legacy_codex_rates(self):
+        from cli import get_pricing
+
+        # Standard USD per million, in input / cache read / output order.
+        single_tier = {
+            "gpt-5.2-codex": (1.75, 0.175, 14),
+            "gpt-5.1-codex": (1.25, 0.125, 10),
+            "gpt-5.1-codex-max": (1.25, 0.125, 10),
+            "gpt-5.1-codex-mini": (0.25, 0.025, 2),
+            "gpt-5-codex": (1.25, 0.125, 10),
+            "gpt-4.1": (2, 0.5, 8),
+            "codex-mini-latest": (1.5, 0.375, 6),
+            "o3": (2, 0.5, 8),
+            "o4-mini": (1.1, 0.275, 4.4),
+        }
+        for model, (inp, read, out) in single_tier.items():
+            with self.subTest(model=model):
+                price = {"input": inp, "cache_read": read, "output": out, "cache_write": 0}
+                self.assertEqual(get_pricing(model, source="codex"), price)
+                self.assertEqual(get_pricing(model, long_context=True, source="codex"), price)
+                self.assertEqual(get_pricing(model), price)
+                self.assertIsNone(get_pricing(model, source="claude"))
+
+        blue, red = "gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"
+        self.assertEqual(get_pricing(blue), get_pricing("gpt-5.6-sol"))
+        self.assertEqual(get_pricing(blue, long_context=True), get_pricing("gpt-5.6-sol", long_context=True))
+        red_price = {"input": 12.5, "cache_read": 1.25, "output": 75,
+                     "cache_write": 15.625, "cache_write_12h": 31.25}
+        self.assertEqual(get_pricing(red), red_price)
+        self.assertEqual(get_pricing(red, long_context=True), red_price)
+
+
+class TestSessionByModelBreakdown(unittest.TestCase):
+    """Regression (#160): a session's turns can span multiple models (e.g. a
+    sub-agent dispatch on a cheaper model). sessions_all must carry a
+    per-model token breakdown so the dashboard prices each model's share
+    separately instead of billing the whole session at its primary model."""
+
+    def setUp(self):
+        self.tmpfile = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        self.tmpfile.close()
+        self.db_path = Path(self.tmpfile.name)
+        conn = get_db(self.db_path)
+        init_db(conn)
+        upsert_sessions(conn, [{
+            "session_id": "sess-multi", "project_name": "user/myproject",
+            "first_timestamp": "2026-04-08T09:00:00Z",
+            "last_timestamp": "2026-04-08T10:00:00Z",
+            "git_branch": "main", "model": "claude-fable-5",
+            "total_input_tokens": 6000, "total_output_tokens": 2500,
+            "total_cache_read": 300, "total_cache_creation": 100,
+            "turn_count": 3,
+        }])
+        insert_turns(conn, [
+            {
+                "session_id": "sess-multi", "timestamp": "2026-04-08T09:00:00Z",
+                "model": "claude-fable-5", "input_tokens": 3000,
+                "output_tokens": 1500, "cache_read_tokens": 200,
+                "cache_creation_tokens": 50, "tool_name": None, "cwd": "/tmp",
+                "message_id": "msg-multi-1",
+            },
+            {
+                "session_id": "sess-multi", "timestamp": "2026-04-08T09:15:00Z",
+                "model": "claude-fable-5", "input_tokens": 2000,
+                "output_tokens": 500, "cache_read_tokens": 50,
+                "cache_creation_tokens": 20, "tool_name": None, "cwd": "/tmp",
+                "message_id": "msg-multi-2",
+            },
+            {
+                "session_id": "sess-multi", "timestamp": "2026-04-08T09:30:00Z",
+                "model": "claude-sonnet-4-6", "input_tokens": 1000,
+                "output_tokens": 500, "cache_read_tokens": 50,
+                "cache_creation_tokens": 30, "tool_name": None, "cwd": "/tmp",
+                "message_id": "msg-multi-3", "is_subagent": 1,
+            },
+        ])
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        os.unlink(self.db_path)
+
+    def test_by_model_has_both_models(self):
+        data = get_dashboard_data(db_path=self.db_path)
+        session = data["sessions_all"][0]
+        self.assertIn("by_model", session)
+        models = {m["model"] for m in session["by_model"]}
+        self.assertEqual(models, {"claude-fable-5", "claude-sonnet-4-6"})
+
+    def test_by_model_per_model_sums(self):
+        data = get_dashboard_data(db_path=self.db_path)
+        session = data["sessions_all"][0]
+        by_model = {m["model"]: m for m in session["by_model"]}
+        fable = by_model["claude-fable-5"]
+        self.assertEqual(fable["input"], 5000)
+        self.assertEqual(fable["output"], 2000)
+        self.assertEqual(fable["cache_read"], 250)
+        self.assertEqual(fable["cache_creation"], 70)
+        sonnet = by_model["claude-sonnet-4-6"]
+        self.assertEqual(sonnet["input"], 1000)
+        self.assertEqual(sonnet["output"], 500)
+        self.assertEqual(sonnet["cache_read"], 50)
+        self.assertEqual(sonnet["cache_creation"], 30)
+
+    def test_by_model_totals_match_session_totals(self):
+        data = get_dashboard_data(db_path=self.db_path)
+        session = data["sessions_all"][0]
+        self.assertEqual(sum(m["input"] for m in session["by_model"]), session["input"])
+        self.assertEqual(sum(m["output"] for m in session["by_model"]), session["output"])
+        self.assertEqual(sum(m["cache_read"] for m in session["by_model"]), session["cache_read"])
+        self.assertEqual(sum(m["cache_creation"] for m in session["by_model"]), session["cache_creation"])
 
 
 class TestPricingCard(unittest.TestCase):

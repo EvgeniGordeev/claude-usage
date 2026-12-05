@@ -1,5 +1,5 @@
 """
-cli.py - Command-line interface for the Claude Code usage dashboard.
+cli.py - Command-line interface for Claude Code and Codex usage.
 
 Commands:
   scan      - Scan JSONL files and update the database
@@ -14,8 +14,10 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime, date, timedelta
 
-from scanner import VERSION
-from pricing import PRICING, get_pricing, calc_cost  # noqa: F401 (re-exported)
+from scanner import LONG_CONTEXT_SQL, VERSION, local_timestamp_sql
+from pricing import (  # noqa: F401 (re-exported for callers and tests)
+    CACHE_WRITE_1H_MULTIPLIER, OPENAI_PRICING, PRICING, calc_cost, get_pricing,
+)
 
 DB_PATH = Path(os.environ.get("CLAUDE_USAGE_DB", Path.home() / ".claude" / "usage.db"))
 
@@ -50,6 +52,42 @@ def require_db():
     return conn
 
 
+def usage_breakdown(conn, start=None, end=None):
+    """Return display totals by model and day, pricing each request tier first."""
+    local_day = local_timestamp_sql("timestamp")
+    where = "WHERE day BETWEEN ? AND ?" if start is not None else ""
+    rows = conn.execute(f"""
+        SELECT {local_day} AS day, COALESCE(NULLIF(model, ''), 'unknown') AS model_name,
+               source, {LONG_CONTEXT_SQL} AS long_context,
+               SUM(input_tokens) AS inp, SUM(output_tokens) AS out,
+               SUM(cache_read_tokens) AS cr, SUM(cache_creation_tokens) AS cc,
+               SUM(cache_creation_1h_tokens) AS cc1h, COUNT(*) AS turns
+        FROM turns
+        {where}
+        GROUP BY day, model_name, source, long_context
+    """, (start, end) if where else ())
+    by_model = {}
+    by_day = {}
+    fields = ("inp", "out", "cr", "cc", "turns")
+    for r in rows:
+        key = (r["model_name"], r["source"])
+        model = by_model.setdefault(key, dict.fromkeys((*fields, "cost"), 0))
+        day = by_day.setdefault(r["day"], dict.fromkeys((*fields, "cost"), 0))
+        cost = calc_cost(key[0], r["inp"] or 0, r["out"] or 0, r["cr"] or 0,
+                         r["cc"] or 0, r["cc1h"] or 0, long_context=r["long_context"], source=key[1])
+        for field in fields:
+            model[field] += r[field] or 0
+            day[field] += r[field] or 0
+        model["cost"] += cost
+        day["cost"] += cost
+    models = sorted(by_model, key=lambda key: (-by_model[key]["inp"] - by_model[key]["out"], key))
+    return [(key, by_model[key]) for key in models], by_day
+
+
+def model_cost(model, source, cost):
+    return "n/a" if source == "codex" and not get_pricing(model, source=source) else fmt_cost(cost)
+
+
 # ── Commands ──────────────────────────────────────────────────────────────────
 
 def cmd_scan(projects_dir=None):
@@ -61,32 +99,21 @@ def cmd_today():
     conn = require_db()
     today = date.today().isoformat()
 
-    rows = conn.execute("""
-        SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            COUNT(*)                   as turns
-        FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
-        GROUP BY model
-        ORDER BY inp + out DESC
-    """, (today,)).fetchall()
+    local_day = local_timestamp_sql("timestamp")
+    rows, _ = usage_breakdown(conn, today, today)
 
-    sessions = conn.execute("""
-        SELECT COUNT(DISTINCT session_id) as cnt
-        FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+    sessions = conn.execute(f"""
+        SELECT COUNT(*) AS cnt FROM (
+            SELECT DISTINCT session_id, source FROM turns WHERE {local_day} = ?
+        )
     """, (today,)).fetchone()
 
-    subagent = conn.execute("""
+    subagent = conn.execute(f"""
         SELECT
             COUNT(*) as turns,
             SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) as tokens
         FROM turns
-        WHERE substr(timestamp, 1, 10) = ?
+        WHERE {local_day} = ?
           AND COALESCE(is_subagent, 0) = 1
     """, (today,)).fetchone()
 
@@ -98,20 +125,21 @@ def cmd_today():
     if not rows:
         print("  No usage recorded today.")
         print()
+        conn.close()
         return
 
     total_inp = total_out = total_cr = total_cc = total_turns = 0
     total_cost = 0.0
 
-    for r in rows:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-        total_cost += cost
+    for (model, source), r in rows:
+        total_cost += r["cost"]
         total_inp += r["inp"] or 0
         total_out += r["out"] or 0
         total_cr  += r["cr"]  or 0
         total_cc  += r["cc"]  or 0
         total_turns += r["turns"]
-        print(f"  {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+        print(f"  {model:<30}  turns={r['turns']:<4}  in={fmt(r['inp']):<8}  "
+              f"out={fmt(r['out']):<8}  cost={model_cost(model, source, r['cost'])}")
 
     hr()
     print(f"  {'TOTAL':<30}  turns={total_turns:<4}  in={fmt(total_inp):<8}  out={fmt(total_out):<8}  cost={fmt_cost(total_cost)}")
@@ -133,38 +161,14 @@ def cmd_week():
     start = start_d.isoformat()
     end = today_d.isoformat()
 
-    by_day_model = conn.execute("""
-        SELECT
-            substr(timestamp, 1, 10)   as day,
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            COUNT(*)                   as turns
-        FROM turns
-        WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
-        GROUP BY day, model
-    """, (start, end)).fetchall()
+    local_day = local_timestamp_sql("timestamp")
+    by_model, per_day = usage_breakdown(conn, start, end)
 
-    by_model = conn.execute("""
-        SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            COUNT(*)                   as turns
-        FROM turns
-        WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
-        GROUP BY model
-        ORDER BY inp + out DESC
-    """, (start, end)).fetchall()
-
-    sessions = conn.execute("""
-        SELECT COUNT(DISTINCT session_id) as cnt
-        FROM turns
-        WHERE substr(timestamp, 1, 10) BETWEEN ? AND ?
+    sessions = conn.execute(f"""
+        SELECT COUNT(*) AS cnt FROM (
+            SELECT DISTINCT session_id, source FROM turns
+            WHERE {local_day} BETWEEN ? AND ?
+        )
     """, (start, end)).fetchone()
 
     print()
@@ -178,16 +182,6 @@ def cmd_week():
         conn.close()
         return
 
-    # Aggregate per-day across models (with per-turn cost attribution)
-    per_day = {}
-    for r in by_day_model:
-        d = r["day"]
-        bucket = per_day.setdefault(d, {"turns": 0, "inp": 0, "out": 0, "cost": 0.0})
-        bucket["turns"] += r["turns"]
-        bucket["inp"]   += r["inp"] or 0
-        bucket["out"]   += r["out"] or 0
-        bucket["cost"]  += calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-
     print("  By Day:")
     for i in range(7):
         d = (start_d + timedelta(days=i)).isoformat()
@@ -199,15 +193,15 @@ def cmd_week():
 
     total_inp = total_out = total_cr = total_cc = total_turns = 0
     total_cost = 0.0
-    for r in by_model:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-        total_cost  += cost
+    for (model, source), r in by_model:
+        total_cost  += r["cost"]
         total_inp   += r["inp"] or 0
         total_out   += r["out"] or 0
         total_cr    += r["cr"]  or 0
         total_cc    += r["cc"]  or 0
         total_turns += r["turns"]
-        print(f"    {r['model']:<30}  turns={r['turns']:<4}  in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+        print(f"    {model:<30}  turns={r['turns']:<4}  in={fmt(r['inp']):<8}  "
+              f"out={fmt(r['out']):<8}  cost={model_cost(model, source, r['cost'])}")
 
     hr()
     print(f"    {'TOTAL':<30}  turns={total_turns:<4}  in={fmt(total_inp):<8}  out={fmt(total_out):<8}  cost={fmt_cost(total_cost)}")
@@ -224,11 +218,11 @@ def cmd_stats():
     conn = require_db()
 
     # Session-level info (count, date range)
-    session_info = conn.execute("""
+    session_info = conn.execute(f"""
         SELECT
             COUNT(*)                  as sessions,
-            MIN(first_timestamp)      as first,
-            MAX(last_timestamp)       as last
+            {local_timestamp_sql("MIN(first_timestamp)")} as first_day,
+            {local_timestamp_sql("MAX(last_timestamp)")} as last_day
         FROM sessions
     """).fetchone()
 
@@ -239,36 +233,31 @@ def cmd_stats():
             SUM(output_tokens)            as out,
             SUM(cache_read_tokens)        as cr,
             SUM(cache_creation_tokens)    as cc,
+            SUM(cache_creation_1h_tokens) as cc1h,
             COUNT(*)                      as turns
         FROM turns
     """).fetchone()
 
     # By model from turns (each turn has the actual model used)
-    by_model = conn.execute("""
-        SELECT
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as inp,
-            SUM(output_tokens)         as out,
-            SUM(cache_read_tokens)     as cr,
-            SUM(cache_creation_tokens) as cc,
-            COUNT(*)                   as turns,
-            COUNT(DISTINCT session_id) as sessions
-        FROM turns
-        GROUP BY model
-        ORDER BY inp + out DESC
-    """).fetchall()
+    by_model, _ = usage_breakdown(conn)
+    model_sessions = {(r["model_name"], r["source"]): r["sessions"] for r in conn.execute("""
+        SELECT COALESCE(NULLIF(model, ''), 'unknown') AS model_name, source,
+               COUNT(DISTINCT session_id) AS sessions
+        FROM turns GROUP BY model_name, source
+    """)}
 
     # Top 5 projects from turns (join with sessions for project name)
     top_projects = conn.execute("""
-        SELECT
-            COALESCE(s.project_name, 'unknown') as project_name,
-            SUM(t.input_tokens)  as inp,
-            SUM(t.output_tokens) as out,
-            COUNT(*)             as turns,
-            COUNT(DISTINCT t.session_id) as sessions
-        FROM turns t
-        LEFT JOIN sessions s ON t.session_id = s.session_id
-        GROUP BY s.project_name
+        SELECT project_name, SUM(inp) AS inp, SUM(out) AS out,
+               SUM(turns) AS turns, COUNT(session_id) AS sessions
+        FROM (
+            SELECT COALESCE(s.project_name, 'unknown') AS project_name, t.session_id,
+                   SUM(t.input_tokens) AS inp, SUM(t.output_tokens) AS out, COUNT(*) AS turns
+            FROM turns t
+            LEFT JOIN sessions s ON t.session_id = s.session_id AND t.source = s.source
+            GROUP BY project_name, t.session_id, t.source
+        )
+        GROUP BY project_name
         ORDER BY inp + out DESC
         LIMIT 5
     """).fetchall()
@@ -282,54 +271,53 @@ def cmd_stats():
         WHERE COALESCE(is_subagent, 0) = 1
     """).fetchone()
 
-    # Daily average (last 30 days)
-    daily_avg = conn.execute("""
+    # Match the dashboard's 30 local calendar days ending today.
+    today = date.today()
+    start = today - timedelta(days=29)
+    daily_avg = conn.execute(f"""
         SELECT
             AVG(daily_inp) as avg_inp,
             AVG(daily_out) as avg_out
         FROM (
             SELECT
-                substr(timestamp, 1, 10) as day,
+                {local_timestamp_sql("timestamp")} as day,
                 SUM(input_tokens) as daily_inp,
                 SUM(output_tokens) as daily_out
             FROM turns
-            WHERE timestamp >= datetime('now', '-30 days')
+            WHERE day BETWEEN ? AND ?
             GROUP BY day
         )
-    """).fetchone()
+    """, (start.isoformat(), today.isoformat())).fetchone()
 
     # Build total cost across all models
-    total_cost = sum(
-        calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-        for r in by_model
-    )
+    total_cost = sum(r["cost"] for _, r in by_model)
 
     print()
     hr("=")
-    print("  Claude Code Usage - All-Time Statistics")
+    tool_name = "claude-usage" if any(source == "codex" for (_, source), _ in by_model) else "Claude Code Usage"
+    print(f"  {tool_name} - All-Time Statistics")
     hr("=")
 
-    first_date = (session_info["first"] or "")[:10]
-    last_date = (session_info["last"] or "")[:10]
+    first_date = session_info["first_day"] or ""
+    last_date = session_info["last_day"] or ""
     print(f"  Period:           {first_date} to {last_date}")
     print(f"  Total sessions:   {session_info['sessions'] or 0:,}")
     print(f"  Total turns:      {fmt(totals['turns'] or 0)}")
     print(f"  Subagent turns:   {fmt(subagent['turns'] or 0)}")
     print()
-    print(f"  Input tokens:     {fmt(totals['inp'] or 0):<12}  (raw prompt tokens)")
+    print(f"  Input tokens:     {fmt(totals['inp'] or 0):<12}  (uncached prompt tokens)")
     print(f"  Output tokens:    {fmt(totals['out'] or 0):<12}  (generated tokens)")
-    print(f"  Cache read:       {fmt(totals['cr'] or 0):<12}  (90% cheaper than input)")
-    print(f"  Cache creation:   {fmt(totals['cc'] or 0):<12}  (25% premium on input)")
+    print(f"  Cache read:       {fmt(totals['cr'] or 0)}")
+    print(f"  Cache creation:   {fmt(totals['cc'] or 0)}")
     print(f"  Subagent tokens:  {fmt(subagent['tokens'] or 0):<12}  (included in totals)")
     print()
     print(f"  Est. total cost:  ${total_cost:.4f}")
     hr()
 
     print("  By Model:")
-    for r in by_model:
-        cost = calc_cost(r["model"], r["inp"] or 0, r["out"] or 0, r["cr"] or 0, r["cc"] or 0)
-        print(f"    {r['model']:<30}  sessions={r['sessions']:<4}  turns={fmt(r['turns'] or 0):<6}  "
-              f"in={fmt(r['inp'] or 0):<8}  out={fmt(r['out'] or 0):<8}  cost={fmt_cost(cost)}")
+    for (model, source), r in by_model:
+        print(f"    {model:<30}  sessions={model_sessions[(model, source)]:<4}  turns={fmt(r['turns']):<6}  "
+              f"in={fmt(r['inp']):<8}  out={fmt(r['out']):<8}  cost={model_cost(model, source, r['cost'])}")
 
     hr()
     print("  Top Projects:")
@@ -350,19 +338,16 @@ def cmd_stats():
 
 def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, surface=None):
     import threading
-    import time
 
-    from dashboard import serve
+    from dashboard import RESCAN_LOCK, serve
 
     host = host or os.environ.get("HOST", "localhost")
     port = int(port or os.environ.get("PORT", "8080"))
 
-    # Bind and serve the port *first*, then scan in the background. A cold scan
-    # over a large ~/.claude/projects backlog can take well over a minute, and
-    # the VS Code extension kills the process if it doesn't answer /api/data
-    # within ~10s (see vscode-extension/src/server-manager.ts). Serving up front
-    # means the port is live immediately; the dashboard shows whatever's already
-    # in the DB and auto-refreshes as the background scan commits new data.
+    # Keep the startup scan in a background thread so the server can bind and
+    # serve without waiting for a large ~/.claude/projects backlog, which can
+    # take well over a minute. The VS Code extension can verify the dashboard
+    # page as soon as the server binds. Usage fills in as the scan commits.
     #
     # Capture cmd_scan into a local so the background thread closes over the
     # current binding — keeps the test suite's mock.patch(cli.cmd_scan) effective
@@ -370,30 +355,30 @@ def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, sur
     scan = cmd_scan
 
     def background_scan():
-        print("Scanning in the background...")
-        scan(projects_dir=projects_dir)
-        print("Background scan complete.")
+        with RESCAN_LOCK:
+            print("Scanning in the background...")
+            scan(projects_dir=projects_dir)
+            print("Background scan complete.")
 
     threading.Thread(target=background_scan, daemon=True).start()
 
     # Open a browser for users running this as a script (see README). The VS Code
     # extension passes --no-browser since it embeds the dashboard in a webview.
+    on_ready = None
     if not no_browser:
         import webbrowser
 
-        def open_browser():
-            time.sleep(1.0)
-            webbrowser.open(f"http://{host}:{port}")
+        def on_ready(url):
+            threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
 
-        threading.Thread(target=open_browser, daemon=True).start()
-
-    serve(host=host, port=port, surface=surface)
+    serve(host=host, port=port, surface=surface,
+          projects_dirs=[projects_dir] if projects_dir else None, on_ready=on_ready)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 USAGE = """
-Claude Code Usage Dashboard
+claude-usage — Claude Code and Codex
 
 Usage:
   python cli.py scan [--projects-dir PATH]   Scan JSONL files and update database
