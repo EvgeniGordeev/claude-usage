@@ -301,5 +301,101 @@ class TestDashboardNoBrowser(unittest.TestCase):
             mock_serve.assert_called_once()
 
 
+class TestDashboardAlreadyRunning(unittest.TestCase):
+    """A second `dashboard` on a taken port reports the running URL."""
+
+    def _serve_page(self, html):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = html.encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def test_reports_url_of_running_dashboard(self):
+        import dashboard
+        page = ("<title>Claude Code Usage Dashboard</title>"
+                "<script>fetch('/api/data')</script>")
+        port = self._serve_page(page)
+        out = io.StringIO()
+        with mock.patch.object(cli, "cmd_scan") as scan, \
+             mock.patch("dashboard.serve") as serve, redirect_stdout(out):
+            cli.cmd_dashboard(host="localhost", port=port, no_browser=True)
+        self.assertIn(f"Dashboard already running at http://127.0.0.1:{port}", out.getvalue())
+        serve.assert_not_called()
+        scan.assert_not_called()
+
+    def test_port_held_by_another_program_exits_with_message(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            sock.listen()
+            port = sock.getsockname()[1]
+            with mock.patch.object(cli, "cmd_scan") as scan, \
+                 mock.patch("dashboard.serve") as serve:
+                with self.assertRaises(SystemExit) as cm:
+                    cli.cmd_dashboard(host="127.0.0.1", port=port, no_browser=True)
+        self.assertIn(f"Port {port}", str(cm.exception))
+        self.assertIn("--port", str(cm.exception))
+        serve.assert_not_called()
+        scan.assert_not_called()
+
+    def test_other_server_is_not_mistaken_for_dashboard(self):
+        import dashboard
+        port = self._serve_page("<title>nginx</title>")
+        self.assertIsNone(dashboard.running_dashboard_url("127.0.0.1", port))
+
+
+class TestCmdPort(unittest.TestCase):
+    """`claude-usage port N` names the program holding a port."""
+
+    def _listen(self):
+        import socket
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen()
+        return sock.getsockname()[1]
+
+    def test_finds_this_process(self):
+        import os
+        port = self._listen()
+        listeners = cli.port_listeners(port)
+        if listeners is None:
+            self.skipTest("lsof/netstat not available")
+        self.assertIn(os.getpid(), [pid for pid, _ in listeners])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.cmd_port(port)
+        self.assertIn(f"Port {port} is used by", out.getvalue())
+        self.assertIn(f"pid {os.getpid()}", out.getvalue())
+
+    def test_free_port_exits_nonzero(self):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        if cli.port_listeners(port) is None:
+            self.skipTest("lsof/netstat not available")
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+            cli.cmd_port(port)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("Nothing is listening", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

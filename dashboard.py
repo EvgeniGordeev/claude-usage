@@ -2750,6 +2750,28 @@ def browser_url(host, port):
     return f"http://{host}:{port}"
 
 
+def running_dashboard_url(host, port, timeout=1.5):
+    """Return the URL if a claude-usage dashboard already answers on host:port.
+
+    Uses the same page markers as the VS Code extension's probe. Proxies are
+    bypassed so a system proxy can't answer for a loopback address.
+    """
+    import urllib.request
+
+    url = browser_url(host, port)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            html = resp.read(2_000_000).decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return None
+    if "<title>Claude Code Usage Dashboard</title>" in html and "fetch('/api/data')" in html:
+        return url
+    return None
+
+
 def is_loopback(host):
     if host.lower() in ("localhost", "localhost."):
         return True

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.7.2 — TBD
+
+### CLI
+
+- `dashboard` now reports the URL of an already-running dashboard on the requested address and exits, instead of failing with "Address already in use". When another program holds the port it exits with a one-line message instead of a traceback, before starting the background scan.
+- Added `claude-usage port [PORT]`, which shows the program (pid, command line, Docker container) listening on a port.
+
 ## v1.7.1 — 2026-12-01
 
 ### Project / docs

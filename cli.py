@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 cli.py - Command-line interface for Claude Code and Codex usage.
 
@@ -339,10 +340,31 @@ def cmd_stats():
 def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, surface=None):
     import threading
 
-    from dashboard import RESCAN_LOCK, serve
+    from dashboard import RESCAN_LOCK, running_dashboard_url, serve
 
     host = host or os.environ.get("HOST", "localhost")
     port = int(port or os.environ.get("PORT", "8080"))
+
+    # A dashboard already serving this address: report where instead of
+    # crashing on "Address already in use" (and skip a redundant scan).
+    existing = running_dashboard_url(host, port)
+    if existing:
+        print(f"Dashboard already running at {existing}")
+        return
+
+    # Something else owns the port: say so plainly instead of a traceback, and
+    # before the background scan starts.
+    import errno
+    import socket
+
+    try:
+        socket.create_server((host, port)).close()
+    except OSError as e:
+        if e.errno == errno.EADDRINUSE:
+            sys.exit(f"Port {port} on {host} is in use by another program.\n"
+                     f"  Find it:  claude-usage port {port}\n"
+                     f"  Or pick another port:  claude-usage dashboard --port {port + 1}")
+        raise
 
     # Keep the startup scan in a background thread so the server can bind and
     # serve without waiting for a large ~/.claude/projects backlog, which can
@@ -375,6 +397,90 @@ def cmd_dashboard(projects_dir=None, host=None, port=None, no_browser=False, sur
           projects_dirs=[projects_dir] if projects_dir else None, on_ready=on_ready)
 
 
+def port_listeners(port):
+    """Return [(pid, name)] for processes listening on TCP ``port``.
+
+    Uses ``lsof`` on macOS/Linux and ``netstat`` + ``tasklist`` on Windows.
+    Returns None when the needed tool is unavailable.
+    """
+    import subprocess
+
+    def run(*cmd):
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    found = []
+    if os.name == "nt":
+        out = run("netstat", "-ano", "-p", "TCP")
+        if out is None:
+            return None
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[3] == "LISTENING" and parts[1].endswith(f":{port}"):
+                pid = parts[4]
+                name = ""
+                listing = run("tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH") or ""
+                if listing.startswith('"'):
+                    name = listing.split('"')[1]
+                found.append((int(pid), name))
+        return found
+    out = run("lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpc")
+    if out is None:
+        return None
+    pid = None
+    for line in out.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("c") and pid is not None:
+            found.append((pid, line[1:]))
+            pid = None
+    return found
+
+
+def cmd_port(port=None):
+    """Show which program is listening on a port (default: the dashboard's)."""
+    import subprocess
+
+    from dashboard import running_dashboard_url
+
+    port = int(port or os.environ.get("PORT", "8080"))
+    listeners = port_listeners(port)
+    if listeners is None:
+        sys.exit("Cannot look up the port: `lsof` (macOS/Linux) or `netstat` (Windows) was not found.")
+    if not listeners:
+        print(f"Nothing is listening on port {port}.")
+        sys.exit(1)
+
+    seen = set()
+    for pid, name in listeners:
+        if pid in seen:
+            continue
+        seen.add(pid)
+        print(f"Port {port} is used by {name or 'unknown'} (pid {pid})")
+        if os.name != "nt":
+            try:
+                cmdline = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                                         capture_output=True, text=True, timeout=10).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                cmdline = ""
+            if cmdline:
+                print(f"  command: {cmdline}")
+        if name.lower().startswith(("com.docker", "docker")):
+            try:
+                containers = subprocess.run(
+                    ["docker", "ps", "--filter", f"publish={port}", "--format", "{{.Names}} ({{.Image}})"],
+                    capture_output=True, text=True, timeout=10).stdout.split("\n")
+            except (OSError, subprocess.SubprocessError):
+                containers = []
+            for container in filter(None, containers):
+                print(f"  docker container: {container}")
+    url = running_dashboard_url("localhost", port)
+    if url:
+        print(f"  This is a claude-usage dashboard: {url}")
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 USAGE = """
@@ -387,6 +493,7 @@ Usage:
   python cli.py stats                        Show all-time statistics
   python cli.py dashboard [--projects-dir PATH] [--host HOST] [--port PORT] [--no-browser] [--surface SURFACE]
                                                  Scan + start dashboard (opens a browser unless --no-browser)
+  python cli.py port [PORT]                  Show which program is listening on a port (default 8080)
   python cli.py --version                    Print the version and exit
 """
 
@@ -396,6 +503,7 @@ COMMANDS = {
     "week": cmd_week,
     "stats": cmd_stats,
     "dashboard": cmd_dashboard,
+    "port": cmd_port,
 }
 
 def parse_named_arg(args, flag):
@@ -427,6 +535,8 @@ def main():
             no_browser="--no-browser" in rest,
             surface=parse_named_arg(rest, "--surface"),
         )
+    elif command == "port":
+        cmd_port(rest[0] if rest and not rest[0].startswith("-") else None)
     elif command == "scan" and projects_dir:
         cmd_scan(projects_dir=projects_dir)
     else:

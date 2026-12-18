@@ -937,8 +937,11 @@ class TestDashboardRequests(unittest.TestCase):
                     with mock.patch.object(cli, "cmd_scan", side_effect=slow_scan), \
                          mock.patch.object(scanner, "scan", return_value=result) as rescan, \
                          mock.patch.object(dashboard, "serve", side_effect=lambda **kwargs: check_busy()):
+                        with socket.socket() as probe:
+                            probe.bind(("127.0.0.1", 0))
+                            free_port = probe.getsockname()[1]
                         try:
-                            cli.cmd_dashboard(no_browser=True)
+                            cli.cmd_dashboard(host="127.0.0.1", port=free_port, no_browser=True)
                         finally:
                             release.set()
                             self.assertTrue(done.wait(5))
